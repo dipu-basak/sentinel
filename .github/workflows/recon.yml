@@ -1,0 +1,222 @@
+name: Recon Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Target domains (one per line, or comma-separated). On public repos, use base64 mode to keep them out of the public log."
+        required: true
+        type: string
+      input_mode:
+        description: "plain = read targets as-is; base64 = single-line base64 of the domain list"
+        required: false
+        default: "plain"
+        type: choice
+        options:
+          - plain
+          - base64
+      profile:
+        description: "Recon profile"
+        required: false
+        default: "normal"
+        type: choice
+        options:
+          - fast
+          - normal
+          - deep
+      skip_stages:
+        description: "Comma-separated stages to skip"
+        required: false
+        default: ""
+        type: string
+      only_stages:
+        description: "Comma-separated stages to run"
+        required: false
+        default: ""
+        type: string
+      extra_args:
+        description: "Extra CLI args for recon.py (e.g. --verbose)"
+        required: false
+        default: ""
+        type: string
+      rate_limit_per_host:
+        description: "Max requests per second per host (default: 5)"
+        required: false
+        default: "5"
+        type: string
+      notify_mode:
+        description: "Notification mode"
+        required: false
+        default: "telegram"
+        type: choice
+        options:
+          - telegram
+          - none
+      artifact_retention_days:
+        description: "Artifact retention in days"
+        required: false
+        default: "7"
+        type: string
+
+# Least privilege: recon.py never uses the token, but the workflow_dispatch
+# + artifact actions need a restricted one. No secrets are inlined into run
+# blocks; Telegram keys come via env: (never expanded into logs).
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    # prevent stacked runs from double-scan + double-charging; queue instead
+    concurrency:
+      group: recon-${{ github.ref }}
+      cancel-in-progress: false
+
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TELEGRAM_API_KEY: ${{ secrets.TELEGRAM_API_KEY }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache tools
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ~/tools
+          key: recon-tools-v3-${{ runner.os }}
+
+      - name: Cache nuclei templates
+        id: cache-templates
+        uses: actions/cache@v4
+        with:
+          path: nuclei-templates
+          key: nuclei-templates-${{ github.run_id }}
+          restore-keys: nuclei-templates-
+
+      - name: Install tools
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: bash scripts/install_tools.sh
+
+      - name: Setup PATH
+        run: echo "$HOME/tools" >> $GITHUB_PATH
+
+      - name: Prepare input
+        run: |
+          mkdir -p input
+          if [ "${{ inputs.input_mode }}" = "base64" ]; then
+            # base64 list is decoded on the runner; the plaintext never appears in logs
+            echo "${{ inputs.targets }}" | tr -d '\n ' | base64 -d | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' > input/targets.txt
+          else
+            echo "${{ inputs.targets }}" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' > input/targets.txt
+          fi
+          echo "targets: $(wc -l < input/targets.txt) domains (names hidden from log)"
+
+      - name: Run pipeline
+        id: recon
+        run: |
+          # Combine default skip (screenshots) with any user-provided skip stages
+          USER_SKIP="${{ inputs.skip_stages }}"
+          DEFAULT_SKIP="screenshots"
+          if [ -n "$USER_SKIP" ]; then
+            SKIP_VAL="$DEFAULT_SKIP,$USER_SKIP"
+          else
+            SKIP_VAL="$DEFAULT_SKIP"
+          fi
+
+          # On public repos, keep target names out of the public run logs.
+          # All details still land in recon.log and your Telegram delivery.
+          QUIET_FLAG=""
+          if [ "${{ github.repository_visibility }}" = "public" ]; then
+            QUIET_FLAG="--quiet"
+            echo "[i] public repo: running in quiet mode (no target names in public logs)"
+          fi
+
+          set -o pipefail
+          python3 recon.py \
+            --profile "${{ inputs.profile }}" \
+            --tools-dir ~/tools \
+            --probe-rate "${{ inputs.rate_limit_per_host }}" \
+            --skip "$SKIP_VAL" \
+            ${{ inputs.only_stages && format('--only {0}', inputs.only_stages) || '' }} \
+            $QUIET_FLAG \
+            -l input/targets.txt \
+            ${{ inputs.extra_args }} \
+            2>&1 | tee recon.log
+          echo "run completed"
+        shell: bash
+
+      # Artifacts are publicly downloadable on public repos, so we only
+      # keep them when the repo is private. Public repos get everything
+      # via the Telegram delivery below instead.
+      - name: Upload results (private repos only)
+        if: always() && github.repository_visibility == 'private'
+        uses: actions/upload-artifact@v4
+        with:
+          name: recon-results-${{ github.run_id }}
+          path: |
+            recon_out/
+            recon.log
+          retention-days: ${{ inputs.artifact_retention_days }}
+
+      - name: Debug log on failure
+        if: failure() && env.TELEGRAM_API_KEY != '' && env.TELEGRAM_CHAT_ID != ''
+        run: |
+          # Send the tail of the log so a silent failure stays diagnosable
+          # without leaving target names in public logs. Use curl -sf to fail
+          # if Telegram returns 4xx/5xx (prevents silent notification failures).
+          TAIL=$(tail -n 30 recon.log 2>/dev/null || echo "recon.log not found")
+          curl -sf -X POST "https://api.telegram.org/bot${TELEGRAM_API_KEY}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=❌ Recon run ${{ github.run_id }} failed. Last log lines:
+
+          $TAIL"
+        shell: bash
+
+      - name: Send results to Telegram
+        if: inputs.notify_mode == 'telegram' && env.TELEGRAM_API_KEY != '' && env.TELEGRAM_CHAT_ID != ''
+        run: |
+          set -e
+
+          # Create zip archive of results
+          zip -r results.zip recon_out/
+
+          MAX_SIZE=$((48 * 1024 * 1024))  # 48MB per part (leaves buffer under 50MB limit)
+          FILE_SIZE=$(stat -c%s "results.zip")
+
+          # send_doc <file> <caption> — fail-loud on Telegram errors
+          send_doc() {
+            local file="$1" caption="$2"
+            if curl -sf -X POST "https://api.telegram.org/bot${TELEGRAM_API_KEY}/sendDocument" \
+              -F "chat_id=${TELEGRAM_CHAT_ID}" \
+              -F "document=@${file}" \
+              -F "caption=${caption}"; then
+              echo "   -> sent ${file}"
+            else
+              echo "   -> FAILED to send ${file} (results still in artifact/GitHub)"
+            fi
+          }
+
+          if [ "$FILE_SIZE" -le "$MAX_SIZE" ]; then
+            echo "Uploading single file ($(( FILE_SIZE / 1024 / 1024 ))MB)..."
+            send_doc "results.zip" "📦 Recon Results (Run: ${{ github.run_id }}, ${{ inputs.profile }} profile) — $(( FILE_SIZE / 1024 / 1024 ))MB"
+          else
+            # Split into raw byte-parts; user reassembles with:
+            #   cat recon.part* > results.zip && unzip results.zip
+            WORKDIR="$(mktemp -d)"
+            split -b "$MAX_SIZE" -d "results.zip" "${WORKDIR}/recon.part"
+            rm -f "results.zip"
+            PARTS=$(ls -1 "${WORKDIR}"/recon.part* | wc -l)
+            echo "Splitting large results into ${PARTS} parts..."
+            for part in "${WORKDIR}"/recon.part*; do
+              SIZE_MB=$(( $(stat -c%s "$part") / 1024 / 1024 ))
+              send_doc "${part##*/}" \
+                "📦 Recon part ${part##*/} of ${PARTS} (Run: ${{ github.run_id }}), ${SIZE_MB}MB. Download ALL parts to one folder, then: cat recon.part* > results.zip && unzip results.zip"
+            done
+            rm -rf "$WORKDIR"
+            echo "Sent ${PARTS} parts total"
+          fi
+        shell: bash

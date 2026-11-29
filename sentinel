@@ -1,0 +1,128 @@
+#!/bin/bash
+
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+GITHUB_REPO="${GITHUB_REPO:-}"
+GITHUB_API="https://api.github.com"
+VERSION="2.0.0"
+
+show_help() {
+  cat <<EOF
+Usage: sentinel [COMMAND] [OPTIONS]
+
+Commands:
+  run               Trigger a new recon workflow via GitHub Actions
+  status            Show running workflows
+  delete <run_id>   Cancel a running workflow
+  show <run_id>     Get workflow status details
+
+Global options:
+  -v, --version     Show current version and exit
+
+Run options:
+  -l, --list        Input file with domains (e.g., scopes.txt)
+  -i, --intensity   Recon intensity profile: fast|normal|deep (default: deep)
+  -x, --skip        Comma-separated stages to skip
+  -o, --only        Comma-separated stages to run only
+  -r, --rate-limit  Max requests per second per host (default: 5)
+  -m, --mode        Notification mode: telegram|none (default: telegram)
+  -b, --base64      Send targets base64-encoded (hides domain names from public run pages)
+
+Examples:
+  sentinel run -l scopes.txt
+  sentinel run -l wildcards.txt -i fast -x screenshots,waf
+  sentinel run -l programs.txt -i deep -r 3
+
+Stages available:
+  scope, passive, puredns, brute, resolve, http, screenshots, ports,
+  urls, uro, analyze, content, waf, nuclei,
+  jsanalysis, secrethunt, gitleaks, infodisc, asnmap, lowhang, report
+EOF
+}
+
+cmd_status() {
+  [[ -z "$GITHUB_TOKEN" ]] && { echo "Error: GITHUB_TOKEN not set"; exit 1; }
+  echo "Fetching running workflows..."
+  curl -s -H "Authorization: token $GITHUB_TOKEN" "$GITHUB_API/repos/$GITHUB_REPO/actions/runs?status=in_progress&per_page=100" | \
+    jq -r '.workflow_runs[] | "\(.id)\t\(.name)\t\(.status)\t\(.created_at)"' | column -t -s $'\t'
+}
+
+cmd_run() {
+  local list_file=""
+  local intensity="deep"
+  local skip_stages=""
+  local only_stages=""
+  local rate_limit="5"
+  local notify_mode="telegram"
+  local input_mode="plain"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -l|--list) list_file="$2"; shift 2 ;;
+      -i|--intensity) intensity="$2"; shift 2 ;;
+      -x|--skip) skip_stages="$2"; shift 2 ;;
+      -o|--only) only_stages="$2"; shift 2 ;;
+      -r|--rate-limit) rate_limit="$2"; shift 2 ;;
+      -m|--mode) notify_mode="$2"; shift 2 ;;
+      -b|--base64) input_mode="base64" ;;
+      -h|--help) show_help; exit 0 ;;
+      *) echo "Error: Unknown argument: $1"; show_help; exit 1 ;;
+    esac
+  done
+
+  [[ -z "$list_file" ]] && { echo "Error: Input file required (-l)"; show_help; exit 1; }
+  [[ ! -f "$list_file" ]] && { echo "Error: File not found: $list_file"; exit 1; }
+  [[ -z "$GITHUB_TOKEN" ]] && { echo "Error: GITHUB_TOKEN not set"; exit 1; }
+  [[ -z "$GITHUB_REPO" ]] && { echo "Error: GITHUB_REPO not set"; exit 1; }
+
+  if [ "$input_mode" = "base64" ]; then
+    # base64 hides the domain names from the public Actions input field
+    targets=$(tr -d '\n ' < "$list_file" | base64 -w 0)
+    echo "→ Sending targets base64-encoded (hidden from public run page)"
+  else
+    targets=$(tr '\n' ',' < "$list_file" | sed 's/,$//')
+  fi
+
+  # Use the workflow's dedicated inputs — do NOT stuff --skip/--only/--rate-limit
+  # into extra_args: that would set recon.py's *global* rate limit and override
+  # the workflow's combined skip value (losing the default screenshot skip).
+  echo "→ Target count: $(wc -l < "$list_file") lines"
+  echo "→ Intensity: $intensity"
+  echo "→ Per-host rate limit: $rate_limit req/s"
+  [[ -n "$skip_stages" ]] && echo "→ Skipping: $skip_stages"
+  [[ -n "$only_stages" ]] && echo "→ Only running: $only_stages"
+  [[ "$input_mode" = "base64" ]] && echo "→ Base64 mode: target names hidden from public UI"
+
+  payload=$(jq -n \
+    --arg targets "$targets" \
+    --arg intensity "$intensity" \
+    --arg skip "$skip_stages" \
+    --arg only "$only_stages" \
+    --arg rate "$rate_limit" \
+    --arg notify "$notify_mode" \
+    --arg mode "$input_mode" \
+    '{ref: "main", inputs: {targets: $targets, input_mode: $mode, profile: $intensity, skip_stages: $skip, only_stages: $only, rate_limit_per_host: $rate, notify_mode: $notify}}')
+
+  echo "Triggering recon workflow..."
+  response=$(curl -s -w "\n%{http_code}" -X POST -H "Authorization: token $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+    "$GITHUB_API/repos/$GITHUB_REPO/actions/workflows/recon.yml/dispatches" -d "$payload")
+
+  http_code=$(echo "$response" | tail -n1)
+  if [[ "$http_code" == "204" ]]; then
+    echo "✓ Workflow triggered successfully!"
+    echo "  Check status with: sentinel status"
+    echo "  View at: https://github.com/$GITHUB_REPO/actions"
+  else
+    echo "✗ Failed to trigger workflow (HTTP $http_code)"
+    echo "$response"
+    exit 1
+  fi
+}
+
+case "${1:-run}" in
+  run) shift; cmd_run "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  delete) shift; echo "Use: gh run cancel <run_id>"; exit 1 ;;
+  show) shift; echo "Use: gh run view $1"; exit 1 ;;
+  -v|--version) echo "sentinel v$VERSION" ;;
+  *) show_help ;;
+esac
