@@ -593,7 +593,7 @@ def clean_host(value: str) -> str:
     return value
 
 
-def resolve_host(host: str) -> list[str]:
+def resolve_host(host: str, timeout: float = 5.0) -> list[str]:
     """Resolve a hostname. No global socket mutation: getaddrinfo here does
     not accept a timeout argument, so we accept that slow lookups hang their
     thread; resolve_many bounds the whole batch with a real deadline."""
@@ -973,7 +973,7 @@ def stage_puredns(ctx: Ctx) -> dict:
     write_lines(ctx.p("subdomains", "puredns.txt"), sorted(resolved))
 
     # Also run puredns bruteforce if wordlist available
-    wordlist = pick_subdomain_wordlist(puredns_limit, ctx.opts.tools_dir)
+    wordlist = pick_subdomain_wordlist(puredns_limit, Path(ctx.opts.tools_dir))
     if wordlist:
         brute_out = ctx.p("subdomains", "puredns_brute.txt")
         cmd_brute = [
@@ -1002,7 +1002,7 @@ def stage_brute(ctx: Ctx) -> dict:
     if limit <= 0:
         return {"tried": 0, "found": 0}
 
-    wordlist = pick_subdomain_wordlist(limit, ctx.opts.tools_dir)
+    wordlist = pick_subdomain_wordlist(limit, Path(ctx.opts.tools_dir))
     labels = load_wordlist(wordlist, limit) if wordlist else []
     if not labels:
         labels = BUILTIN_SUBDOMAINS[:limit]
@@ -1560,7 +1560,7 @@ def stage_content(ctx: Ctx) -> dict:
     if not selected:
         return {"hits": 0}
 
-    wordlist, source = load_web_wordlist(ctx.opts.tools_dir)
+    wordlist, source = load_web_wordlist(Path(ctx.opts.tools_dir))
     if not wordlist:
         ctx.log.warn("no local content wordlist found")
         return {"hits": 0}
@@ -1817,8 +1817,8 @@ def stage_jsanalysis(ctx: Ctx) -> dict:
             if name and not name.startswith(("//", "http")) and "." in name:
                 local_hst.add(name.lower().rstrip("."))
         with lock:
-            found_endpoints |= local_ep
-            found_hosts |= local_hst
+            found_endpoints.update(local_ep)
+            found_hosts.update(local_hst)
             index_rows.append(f"{url}\tok" if body else f"{url}\tempty")
 
     items = [(u, (urllib.parse.urlsplit(u).hostname or "unknown").lower()) for u in js_urls]
