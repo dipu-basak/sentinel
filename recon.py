@@ -59,7 +59,7 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 
 STAGES = [
     "scope", "passive", "puredns", "brute", "resolve", "http", "screenshots", "ports",
-    "urls", "uro", "analyze", "content", "waf", "nuclei",
+    "urls", "uro", "analyze", "content", "waf", "xss", "nuclei",
     "jsanalysis", "secrethunt", "gitleaks", "infodisc", "asnmap", "lowhang",
     "report",
 ]
@@ -90,6 +90,7 @@ PROFILES = {
         "gitleaks": True,
         "uro": True,
         "asnmap": False,
+        "xss_limit": 50,
     },
     "normal": {
         "amass": True,
@@ -116,6 +117,7 @@ PROFILES = {
         "gitleaks": True,
         "uro": True,
         "asnmap": True,
+        "xss_limit": 100,
     },
     "deep": {
         "amass": True,
@@ -142,6 +144,7 @@ PROFILES = {
         "gitleaks": True,
         "uro": True,
         "asnmap": True,
+        "xss_limit": 150,
     },
 }
 
@@ -162,6 +165,7 @@ TOOL_ROLES = {
     "gitleaks": "secret detection (entropy + regex)",
     "uro": "URL deduplication & decluttering",
     "asnmap": "ASN-based network range mapping",
+    "dalfox": "XSS scanning via parameter extraction",
 }
 
 BUILTIN_SUBDOMAINS = """
@@ -1966,6 +1970,46 @@ def stage_gitleaks(ctx: Ctx) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# XSS hunting with dalfox
+# ---------------------------------------------------------------------------
+
+def stage_xss(ctx: Ctx) -> dict:
+    """Run dalfox on curated parametric URLs; skip if tool missing."""
+    limit = int(ctx.profile.get("xss_limit") or 0)
+    if limit <= 0 or not ctx.tools.has("dalfox"):
+        return {"checked": 0, "findings": 0}
+
+    # Use only parameterized URLs from "interesting" set to stay within rate limits
+    urls = read_lines(ctx.p("urls", "params.txt"))
+    if not urls:
+        return {"checked": 0, "findings": 0}
+    candidates = sorted(urls)[:limit]
+
+    xss_dir = ctx.p("xss")
+    xss_dir.mkdir(parents=True, exist_ok=True)
+    input_file = xss_dir / "targets.txt"
+    write_lines(input_file, candidates)
+
+    report_json = xss_dir / "findings.jsonl"
+    cmd = [
+        ctx.tools.path("dalfox"), "pipe",
+        "--input", str(input_file),
+        "--output-type", "json",
+        "-o", str(report_json),
+        "--min-time-to-idle", "2000",
+        "--skip-params", "fb_dtsg,gql_id,qs",  # common noise reducers
+    ]
+    run_cmd(ctx, "dalfox", cmd, timeout=1800)
+
+    results = read_jsonl(report_json)
+    # Filter to confirmed XSS findings (severity = xss)
+    xss_hits = [r for r in results if r.get("Type") == "xss"]
+    write_lines(xss_dir / "confirmed.txt", [r.get("Output", "") for r in xss_hits])
+    ctx.log.info(f"xss/dalfox: {len(xss_hits)} confirmed XSS findings out of {len(results)} total results")
+    return {"checked": len(candidates), "findings": len(xss_hits)}
+
+
+# ---------------------------------------------------------------------------
 # information disclosure hunting
 # ---------------------------------------------------------------------------
 
@@ -2761,6 +2805,7 @@ def stage_plan(ctx: Ctx) -> dict[str, tuple[bool, str]]:
         "jsanalysis": (int(p.get("js_limit") or 0) > 0, "JS analysis disabled"),
         "secrethunt": (int(p.get("secret_urls") or 0) > 0, "Secret hunting disabled"),
         "gitleaks": (p.get("gitleaks") and t.has("gitleaks"), "gitleaks disabled or missing"),
+        "xss": (int(p.get("xss_limit") or 0) > 0 and t.has("dalfox"), "xss disabled or dalfox missing"),
         "infodisc": (int(p.get("info_hosts") or 0) > 0, "Info disclosure scanning disabled"),
         "asnmap": (p.get("asnmap") and t.has("asnmap"), "asnmap disabled or missing"),
         "lowhang": (True, ""),
@@ -2786,6 +2831,7 @@ STAGE_FUNCS = {
     "jsanalysis": stage_jsanalysis,
     "secrethunt": stage_secrethunt,
     "gitleaks": stage_gitleaks,
+    "xss": stage_xss,
     "infodisc": stage_infodisc,
     "asnmap": stage_asnmap,
     "lowhang": stage_lowhang,

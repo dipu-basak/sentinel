@@ -39,13 +39,19 @@ for pkg_info in \
   "nuclei:3.7.0" \
   "katana:1.4.0" \
   "asnmap:1.0.6" \
+  "dalfox:2.8.1" \
 ; do
   IFS=':' read -r name ver <<< "$pkg_info"
   echo "[+] $name v$ver"
-  dl "${name}_${ver}.zip" \
-    "https://github.com/projectdiscovery/$name/releases/download/v${ver}/${name}_${ver}_linux_amd64.zip" \
-    "${name}_${ver}.zip" \
-    && unzip -oq "${name}_${ver}.zip" && rm -f "${name}_${ver}.zip"
+  if [ "$name" = "dalfox" ]; then
+    dl dalfox.tgz "https://github.com/hahwul/dalfox/releases/download/v${ver}/dalfox_${ver}_linux_amd64.tar.gz" dalfox.tgz \
+      && tar -xzf dalfox.tgz && rm -f dalfox.tgz
+  else
+    dl "${name}_${ver}.zip" \
+      "https://github.com/projectdiscovery/$name/releases/download/v${ver}/${name}_${ver}_linux_amd64.zip" \
+      "${name}_${ver}.zip" \
+      && unzip -oq "${name}_${ver}.zip" && rm -f "${name}_${ver}.zip"
+  fi
 done
 
 # --- Additional high-impact tools -----------------------------------------

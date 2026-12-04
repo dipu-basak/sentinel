@@ -29,7 +29,7 @@
 
 ```
 scope → passive → puredns → brute → resolve → http → screenshots → ports
-  → urls → uro → analyze → content → waf → nuclei
+  → urls → uro → analyze → content → waf → xss → nuclei
   → jsanalysis → secrethunt → gitleaks → infodisc → asnmap → lowhang → report
 ```
 
@@ -52,6 +52,7 @@ scope → passive → puredns → brute → resolve → http → screenshots →
 | **jsanalysis** | JavaScript endpoint extraction | Python regex + polite HTTP |
 | **secrethunt** | Secret/credential hunting | Python regex (AWS, JWT, tokens, DB strings) |
 | **gitleaks** | High-confidence secret detection (entropy + regex) | gitleaks |
+| **xss** | XSS scanning via dalfox on parametric URLs | dalfox |
 | **infodisc** | Information disclosure scanning | Polite HTTP (.env, .git/config, swagger, phpinfo, etc.) |
 | **asnmap** | ASN-based network range mapping | asnmap |
 | **lowhang** | Prioritized target ranking | Aggregates all prior stage data (zero requests) |

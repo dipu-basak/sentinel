@@ -34,7 +34,7 @@ Examples:
 
 Stages available:
   scope, passive, puredns, brute, resolve, http, screenshots, ports,
-  urls, uro, analyze, content, waf, nuclei,
+  urls, uro, analyze, content, waf, xss, nuclei,
   jsanalysis, secrethunt, gitleaks, infodisc, asnmap, lowhang, report
 EOF
 }
