@@ -87,7 +87,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/tools
-          key: recon-tools-v3-${{ runner.os }}
+          key: recon-tools-v4-${{ runner.os }}
 
       - name: Cache nuclei templates
         id: cache-templates

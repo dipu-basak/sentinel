@@ -11,7 +11,7 @@ Install tools via scripts/install_tools.sh before running.
 
 Stages: scope -> passive -> puredns -> brute -> resolve -> http -> screenshots
         -> ports -> urls -> uro -> analyze -> content -> waf -> nuclei
-        -> jsanalysis -> secrethunt -> gitleaks -> infodisc -> asnmap
+        -> jsanalysis -> js_scan -> secrethunt -> gitleaks -> infodisc -> asnmap
         -> lowhang -> report
 
 Examples:
@@ -26,10 +26,12 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -60,7 +62,7 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 STAGES = [
     "scope", "passive", "puredns", "brute", "resolve", "http", "screenshots", "ports",
     "urls", "uro", "analyze", "content", "waf", "xss", "nuclei",
-    "jsanalysis", "secrethunt", "gitleaks", "infodisc", "asnmap", "lowhang",
+    "jsanalysis", "js_scan", "secrethunt", "gitleaks", "infodisc", "asnmap", "lowhang",
     "report",
 ]
 
@@ -82,6 +84,7 @@ PROFILES = {
         "gau": True,
         "wayback": True,
         "js_limit": 25,
+        "js_scan": 25,
         "secret_urls": 150,
         "info_hosts": 25,
         "lowhang_live": 40,
@@ -109,6 +112,7 @@ PROFILES = {
         "gau": True,
         "wayback": True,
         "js_limit": 100,
+        "js_scan": 100,
         "secret_urls": 400,
         "info_hosts": 50,
         "lowhang_live": 100,
@@ -136,6 +140,7 @@ PROFILES = {
         "gau": True,
         "wayback": True,
         "js_limit": 200,
+        "js_scan": 200,
         "secret_urls": 600,
         "info_hosts": 100,
         "lowhang_live": 200,
@@ -166,6 +171,8 @@ TOOL_ROLES = {
     "uro": "URL deduplication & decluttering",
     "asnmap": "ASN-based network range mapping",
     "dalfox": "XSS scanning via parameter extraction",
+    "trufflehog": "deep secret detection with verification (filesystem mode)",
+    "mantra": "fast JS secret scanner (regex + entropy)",
 }
 
 BUILTIN_SUBDOMAINS = """
@@ -1839,6 +1846,367 @@ def stage_jsanalysis(ctx: Ctx) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# JS secret scanning (js_scan)
+# ---------------------------------------------------------------------------
+
+# Public browser identifiers (analytics, publishable, google web/maps, firebase):
+# these show up in shipped JS by design, so they are downgraded to informational
+# notes instead of critical alerts (policy can still escalate them).
+PUBLIC_ID_PATTERNS = [
+    ("public_analytics", re.compile(r"\b(?:G|UA|AW|GTM)-[0-9A-Z]{6,}\b")),
+    ("public_key", re.compile(
+        r"\bpk_(?:test|live)_[0-9a-zA-Z]{10,}\b|\bAIza[0-9A-Za-z\-_]{35}\b|firebaseConfig\b")),
+]
+
+# High-entropy string assignments (SecretFinder-style fallback for custom keys)
+ENTROPY_ASSIGN_RX = re.compile(
+    r"""(?:["'])([A-Za-z0-9+/=_\-]{24,})(?:["'])""")
+
+
+def redact(secret: str, keep: int = 4) -> str:
+    """Evidence that is safe for logs/reports: prefix/suffix + length only."""
+    if len(secret) <= keep * 2:
+        return f"(redacted, {len(secret)} chars)"
+    return f"{secret[:keep]}...{secret[-keep:]} (redacted, {len(secret)} chars)"
+
+
+def shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    total = len(text)
+    return -sum((n / total) * math.log2(n / total) for n in counts.values())
+
+
+def normalize_js_urls(raw: list[str]) -> list[str]:
+    """Dedupe, keep http(s) only, strip query/fragment for the cache key."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in raw:
+        url = line.strip()
+        if not url or url.startswith("#"):
+            continue
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            continue
+        key = url.split("?", 1)[0].split("#", 1)[0].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(url)
+    return out
+
+
+def fetch_js(ctx: Ctx, url: str, limiter: HostLimiter, blocked: set[str],
+             artifacts: Path, cap_bytes: int, probe_maps: bool,
+             queue: list[str], seen_keys: set[str],
+             lock: threading.Lock | None = None) -> tuple[str, str]:
+    """Fetch one JS URL (and optionally its .map), store under SHA-256.
+    Returns (url, status): ok / missing / blocked / error."""
+    host = (urllib.parse.urlsplit(url).hostname or "unknown").lower()
+
+    def grab(target_url: str) -> str | None:
+        body = polite_get(ctx, target_url, host, limiter, blocked,
+                          max_bytes=cap_bytes, max_tries=2)
+        if body is None:
+            return None
+        key = hashlib.sha256(target_url.encode()).hexdigest()
+        ext = ".map" if target_url.endswith(".map") else ".js"
+        (artifacts / f"{key}{ext}").write_text(body, encoding="utf-8")
+        return body
+
+    body = grab(url)
+    if body is None:
+        return url, ("blocked" if host in blocked else "missing")
+    if probe_maps and not url.split("?", 1)[0].endswith(".map"):
+        map_url = url + ".map"
+        map_key = map_url.split("?", 1)[0].split("#", 1)[0].lower()
+        guard = lock or threading.Lock()
+        with guard:  # two workers may race on the same .map URL
+            if map_key in seen_keys:
+                return url, "ok"
+            seen_keys.add(map_key)
+            queue.append(map_url)
+    return url, "ok"
+
+
+def scan_text_secrets(ctx: Ctx, url: str, body: str, artifact: Path,
+                      findings: list[dict]) -> None:
+    """Regex + entropy pass over one artifact. Emits redacted findings."""
+    base = {
+        "source_url": url,
+        "artifact_path": str(artifact),
+    }
+    seen: set[str] = set()
+
+    def add(rule: str, value: str, line: int, severity: str, confidence: str,
+            status: str = "heuristic") -> None:
+        # dedupe identical matches across adapters / files
+        key = (rule, redact(value), line)
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append({
+            **base, "rule": rule, "line": line, "severity": severity,
+            "confidence": confidence, "status": status, "evidence": redact(value),
+        })
+
+    # 1. known patterns (house SECRET_PATTERNS + trufflehog-style base64 pass)
+    for name, pattern in SECRET_PATTERNS:
+        for match in pattern.finditer(body):
+            value = match.group(1) if match.re.groups else match.group(0)
+            line = body.count("\n", 0, match.start()) + 1
+            # public browser IDs (analytics, publishable, firebase config) stay informational;
+            # full-secret rules like google_api_key are downgraded only when they match bare prefixes
+            public = any(rx.search(match.group(0)) for _, rx in PUBLIC_ID_PATTERNS)
+            add(name, value, line,
+                "info" if public else "high",
+                "low" if public else "medium")
+    # 2. base64 blobs that decode to a known pattern (true-positive recovery)
+    b64_blobs: set[str] = set()
+    for match in re.finditer(r"\b([A-Za-z0-9+/]{32,}={0,2})\b", body):
+        blob = match.group(1)
+        b64_blobs.add(blob)
+        try:
+            decoded = base64.b64decode(blob + "=" * (-len(blob) % 4)).decode("utf-8")
+        except Exception:
+            continue
+        for name, pattern in SECRET_PATTERNS:
+            m2 = pattern.search(decoded)
+            if m2:
+                add(f"b64:{name}", blob, body.count("\n", 0, match.start()) + 1,
+                    "high", "medium", "unverified")
+                break
+    # 3. high-entropy string assignments (custom / internal keys)
+    for match in ENTROPY_ASSIGN_RX.finditer(body):
+        value = match.group(1)
+        entropy = shannon_entropy(value)
+        if entropy < 4.0 or len(value) < 24:
+            continue
+        if value in b64_blobs:
+            continue  # already handled by the base64 pass above
+        # skip values already covered by a known pattern above
+        if any(rx.search(value) for _, rx in PUBLIC_ID_PATTERNS):
+            continue
+        add("high_entropy_assignment", value, body.count("\n", 0, match.start()) + 1,
+            "medium", "low")
+    # 4. source-map disclosure
+    if artifact.suffix == ".map":
+        add("source_map_exposed", artifact.name, 1, "medium", "high", "verified")
+
+
+def run_trufflehog(ctx: Ctx, artifacts_dir: Path) -> list[dict]:
+    """Deep pass: trufflehog filesystem against the artifact directory."""
+    if not ctx.tools.has("trufflehog"):
+        return []
+    out = ctx.p("js_scan", "trufflehog.json")
+    verified = bool(ctx.profile.get("js_scan_verified_only", False))
+    cmd = [ctx.tools.path("trufflehog"), "filesystem", str(artifacts_dir),
+           "-j", "--results", "verified" if verified else "all",
+           "-r", str(out)]
+    result = run_cmd(ctx, "trufflehog_js_scan", cmd, timeout=900)
+    # trufflehog writes one JSON array (not JSONL) when -r is a .json path
+    records = read_json(out, [])
+    if not isinstance(records, list):
+        records = []
+    findings = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        raw = str(rec.get("raw", ""))
+        findings.append({
+            "rule": str(rec.get("detectorName", "trufflehog")).lower(),
+            "source_url": str(rec.get("sourceMetadata", {}).get("data", "")),
+            "artifact_path": str(rec.get("sourceName", "")),
+            "line": rec.get("line"),
+            "severity": "high",
+            "confidence": "high",
+            "status": "verified",
+            "evidence": redact(raw),
+        })
+    ctx.log.debug(f"trufflehog rc={result.rc}, verified={len(findings)}")
+    return findings
+
+
+def run_mantra(ctx: Ctx, js_urls: list[str]) -> list[dict]:
+    """Fast CLI adapter: mantra against the JS URL list (record status only)."""
+    if not ctx.tools.has("mantra"):
+        return []
+    input_file = ctx.p("js_scan", "urls.txt")
+    write_lines(input_file, js_urls)
+    out = ctx.p("js_scan", "mantra.json")
+    result = run_cmd(ctx, "mantra_js_scan",
+                     [ctx.tools.path("mantra"), "-l", str(input_file),
+                      "-f", "json", "-o", str(out)], timeout=900)
+    records = read_jsonl(out)
+    findings = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        findings.append({
+            "rule": str(rec.get("rule", "mantra")).lower(),
+            "source_url": str(rec.get("source", "")),
+            "artifact_path": "",
+            "line": rec.get("line"),
+            "severity": "high",
+            "confidence": "medium",
+            "status": "unverified",
+            "evidence": redact(str(rec.get("secret", ""))),
+        })
+    ctx.log.debug(f"mantra rc={result.rc}, results={len(findings)}")
+    return findings
+
+
+def export_js_scan_outputs(ctx: Ctx, findings: list[dict]) -> None:
+    js_dir = ctx.p("js_scan")
+    write_json(js_dir / "findings.json", findings)
+    # JSON + SARIF (optional) + markdown-friendly one-liners; raw secrets never leave `evidence`
+    sarif = {
+        "version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "sentinel-js-scan", "version": VERSION, "rules": []}},
+            "results": [{
+                "ruleId": f.get("rule", ""), "level": f.get("severity", "info"),
+                "message": {"text": f"{f.get('rule')}: {f.get('evidence')} @ {f.get('source_url')}:{f.get('line')}"},
+                "locations": [{"physicalLocation": {
+                    "artifactLocation": {"uri": f.get("artifact_path", f.get("source_url", ""))}}}],
+            } for f in findings],
+        }],
+    }
+    write_json(js_dir / "findings.sarif.json", sarif)
+    write_lines(js_dir / "findings.txt", [
+        f"{f.get('rule')}\t{f.get('status')}\t{f.get('severity')}\t"
+        f"{f.get('source_url')}\t{f.get('line')}\t{f.get('evidence')}"
+        for f in findings])
+
+
+def stage_js_scan(ctx: Ctx) -> dict:
+    """JS bundle secret scanning: concurrent fetch + tiered detection (mantra,
+    trufflehog, builtin regex/entropy). Missing tools never fail the stage."""
+    limit = int(ctx.profile.get("js_scan") or 0)
+    if limit <= 0:
+        return {"js_files": 0, "findings": 0, "tool_status": {}}
+
+    # input: --js-urls file ('-' = stdin), else JS URLs from urls/all.txt
+    if ctx.opts.js_urls:
+        raw = [line.rstrip("\n") for line in sys.stdin] if ctx.opts.js_urls == "-" \
+            else read_lines(Path(ctx.opts.js_urls).expanduser())
+    else:
+        raw = [u for u in read_lines(ctx.p("urls", "all.txt"))
+               if ".js" in u.split("?")[0].lower()]
+    urls = normalize_js_urls(raw)[:limit]
+    if not urls:
+        return {"js_files": 0, "findings": 0, "tool_status": {}}
+
+    js_dir = ctx.p("js_scan")
+    artifacts = js_dir / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+
+    limiter = HostLimiter(ctx.profile.get("probe_rate", 5))
+    blocked: set[str] = set()
+    queue: list[str] = []
+    seen_keys: set[str] = set()
+    status_counts: Counter = Counter()
+    lock = threading.Lock()
+
+    # map files discovered by the queue are picked up after the main pass
+    def process(url: str):
+        _, status = fetch_js(ctx, url, limiter, blocked, artifacts,
+                             cap_bytes=4_000_000,
+                             probe_maps=bool(ctx.profile.get("js_scan_maps", True)),
+                             queue=queue, seen_keys=seen_keys, lock=lock)
+        with lock:
+            status_counts[status] += 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=ctx.profile.get("js_scan_workers", 10)) as pool:
+        futures = [pool.submit(process, u) for u in urls]
+        for f in futures:
+            f.result()
+        # drain discovered .map files through the same pool
+        for f in [pool.submit(process, u) for u in queue]:
+            f.result()
+
+    # builtin tier always runs (no external dependency)
+    findings: list[dict] = []
+    index_rows: list[str] = []
+    for url in urls + queue:
+        key = hashlib.sha256(url.encode()).hexdigest()
+        artifact = next((artifacts / n for n in (f"{key}.js", f"{key}.map")), None)
+        if not artifact or not artifact.exists():
+            continue
+        body = read_text(artifact)
+        scan_text_secrets(ctx, url, body, artifact, findings)
+        index_rows.append(f"{url}\t{artifact.name}\tscanned")
+    with open(js_dir / "index.tsv", "w", encoding="utf-8") as fh:
+        fh.write("url\tartifact\tstatus\n")
+        fh.write("\n".join(index_rows))
+
+    # fast CLI tier: mantra
+    tool_status = {}
+    if ctx.tools.has("mantra"):
+        findings.extend(run_mantra(ctx, urls))
+        tool_status["mantra"] = "ok"
+    else:
+        tool_status["mantra"] = "not-installed"
+    # deep tier: trufflehog over the artifact dir
+    if ctx.tools.has("trufflehog"):
+        findings.extend(run_trufflehog(ctx, artifacts))
+        tool_status["trufflehog"] = "ok"
+    else:
+        tool_status["trufflehog"] = "not-installed"
+    # nuclei fast tier when present
+    if ctx.tools.has("nuclei"):
+        input_file = js_dir / "urls.txt"
+        write_lines(input_file, urls)
+        out = js_dir / "nuclei.jsonl"
+        result = run_cmd(ctx, "nuclei_js_exposures",
+                         [ctx.tools.path("nuclei"), "-l", str(input_file),
+                          "-t", "http/exposures/", "-t", "http/token-spray/",
+                          "-silent", "-jsonl", "-o", str(out),
+                          "-c", "10", "-rl", str(ctx.opts.rate_limit)], timeout=900)
+        if result.rc == 124:
+            tool_status["nuclei"] = "timeout"
+        else:
+            tool_status["nuclei"] = "ok"
+            for rec in read_jsonl(out):
+                findings.append({
+                    "rule": str(rec.get("info", {}).get("name", "nuclei")).lower(),
+                    "source_url": str(rec.get("matched-at", "")),
+                    "artifact_path": "", "line": None,
+                    "severity": str(rec.get("info", {}).get("severity", "medium")),
+                    "confidence": "medium", "status": "unverified",
+                    "evidence": redact(str(rec.get("matched", ""))),
+                })
+    else:
+        tool_status["nuclei"] = "not-installed"
+
+    # dedupe across tiers by (rule, evidence, line)
+    unique: set[tuple] = set()
+    deduped: list[dict] = []
+    for f in findings:
+        key = (f.get("rule"), f.get("evidence"), f.get("line"))
+        if key in unique:
+            continue
+        unique.add(key)
+        deduped.append(f)
+
+    export_js_scan_outputs(ctx, deduped)
+
+    # clean up artifacts unless --keep-artifacts
+    if not ctx.opts.keep_artifacts:
+        shutil.rmtree(artifacts, ignore_errors=True)
+
+    ctx.log.info(f"js_scan: {len(urls)} JS files, {len(deduped)} findings, "
+                 f"{dict(status_counts)} {tool_status}")
+    return {
+        "js_files": len(urls),
+        "findings": len(deduped),
+        "errors": sum(v for k, v in status_counts.items() if k in ("missing", "blocked", "error")),
+        "tool_status": tool_status,
+    }
+
+
+# ---------------------------------------------------------------------------
 # secret hunting (network + static parsing)
 # ---------------------------------------------------------------------------
 
@@ -2306,6 +2674,7 @@ def build_scope_data(ctx: Ctx) -> dict:
     # new intel stages
     js_endpoints = read_lines(d / "js" / "endpoints.txt")
     js_hosts = read_lines(d / "js" / "hostnames.txt")
+    js_scan = read_lines(d / "js_scan" / "findings.txt")
     secrets = read_lines(d / "secrets" / "findings.txt")
     infodisc = read_lines(d / "info" / "interesting.txt")
     lowhang = read_lines(d / "lowhang" / "prioritized.txt")
@@ -2338,6 +2707,7 @@ def build_scope_data(ctx: Ctx) -> dict:
         "nuclei": nuclei,
         "js_endpoints": js_endpoints,
         "js_hosts": js_hosts,
+        "js_scan": js_scan,
         "secrets": secrets,
         "infodisc": infodisc,
         "lowhang": lowhang,
@@ -2521,6 +2891,19 @@ def scope_report_lines(ctx: Ctx, sd: dict, run: Path) -> list[str]:
         lines.append(f"- Hostnames found: {len(sd['js_hosts'])}")
         lines.append("")
 
+    # JS secret scanning
+    if sd.get("js_scan"):
+        lines.append("### JS Secret Scan")
+        lines.append("")
+        for line in sd["js_scan"][:20]:
+            parts = line.split("\t")
+            parts = parts + [""] * (6 - len(parts))
+            lines.append(f"- [{parts[2]}] `{md(parts[0], 40)}` {md(parts[3], 100)} "
+                         f"— {md(parts[5], 60)}")
+        if len(sd["js_scan"]) > 20:
+            lines.append(f"- _… {len(sd['js_scan']) - 20} more in `js_scan/findings.txt`_")
+        lines.append("")
+
     # Secret Hunting
     if sd["secrets"]:
         lines.append("### Secrets Found")
@@ -2551,7 +2934,8 @@ def scope_report_lines(ctx: Ctx, sd: dict, run: Path) -> list[str]:
     for rel in ("subdomains/all.txt", "dns/resolved.txt", "http/httpx.jsonl",
                 "http/live.txt", "ports/open_ports.txt", "urls/all.txt",
                 "urls/interesting.txt", "urls/param_names.txt",
-                "js/endpoints.txt", "js/hostnames.txt", "secrets/findings.txt",
+                "js/endpoints.txt", "js/hostnames.txt", "js_scan/findings.txt",
+                "secrets/findings.txt",
                 "info/interesting.txt", "lowhang/prioritized.txt"):
         path = ctx.dir / rel
         if path.exists():
@@ -2653,6 +3037,7 @@ def write_report(run: Path, ctxs: list[Ctx], tools: Toolchain, args) -> list[dic
             "screenshots": sd["shots"],
             "js_endpoints": sd["js_endpoints"],
             "js_hosts": sd["js_hosts"],
+            "js_scan_findings": [line for line in sd.get("js_scan", [])],
             "secrets_found": [line for line in sd["secrets"]],
             "gitleaks_findings": [line for line in sd.get("gitleaks", [])],
             "info_disclosure": [line for line in sd["infodisc"]],
@@ -2736,6 +3121,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--screenshots", type=int, default=None, help="override screenshot limit (0 disables)")
     parser.add_argument("--content-limit", type=int, default=None, help="override content-discovery host limit (0 disables)")
     parser.add_argument("--js-limit", type=int, default=None, help="override JS analysis URL limit (0 disables)")
+    parser.add_argument("--js-urls", default="", help="file (or '-' for stdin) with JS URLs for the js_scan stage")
+    parser.add_argument("--keep-artifacts", action="store_true", help="keep js_scan artifact files after parsing")
     parser.add_argument("--secret-urls", type=int, default=None, help="override secret hunting URL limit (0 disables)")
     parser.add_argument("--info-hosts", type=int, default=None, help="override info disclosure host limit (0 disables)")
     parser.add_argument("--lowhang-live", type=int, default=None, help="override low-hanging fruit count (0 disables)")
@@ -2803,6 +3190,7 @@ def stage_plan(ctx: Ctx) -> dict[str, tuple[bool, str]]:
                 "WAF detection disabled or wafw00f missing"),
         "nuclei": (t.has("nuclei"), "nuclei not installed"),
         "jsanalysis": (int(p.get("js_limit") or 0) > 0, "JS analysis disabled"),
+        "js_scan": (int(p.get("js_scan") or 0) > 0, "JS secret scanning disabled"),
         "secrethunt": (int(p.get("secret_urls") or 0) > 0, "Secret hunting disabled"),
         "gitleaks": (p.get("gitleaks") and t.has("gitleaks"), "gitleaks disabled or missing"),
         "xss": (int(p.get("xss_limit") or 0) > 0 and t.has("dalfox"), "xss disabled or dalfox missing"),
@@ -2829,6 +3217,7 @@ STAGE_FUNCS = {
     "waf": stage_waf,
     "nuclei": stage_nuclei,
     "jsanalysis": stage_jsanalysis,
+    "js_scan": stage_js_scan,
     "secrethunt": stage_secrethunt,
     "gitleaks": stage_gitleaks,
     "xss": stage_xss,

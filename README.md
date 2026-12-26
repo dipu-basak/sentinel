@@ -30,7 +30,7 @@
 ```
 scope → passive → puredns → brute → resolve → http → screenshots → ports
   → urls → uro → analyze → content → waf → xss → nuclei
-  → jsanalysis → secrethunt → gitleaks → infodisc → asnmap → lowhang → report
+  → jsanalysis → js_scan → secrethunt → gitleaks → infodisc → asnmap → lowhang → report
 ```
 
 | Stage | Purpose | Tool(s) |
@@ -50,6 +50,7 @@ scope → passive → puredns → brute → resolve → http → screenshots →
 | waf | WAF detection | wafw00f |
 | nuclei | Vulnerability scanning | nuclei |
 | **jsanalysis** | JavaScript endpoint extraction | Python regex + polite HTTP |
+| **js_scan** | JS bundle secret scanning (fetch + tiered detection, redacted findings) | built-in regex/entropy, mantra, trufflehog, nuclei exposures |
 | **secrethunt** | Secret/credential hunting | Python regex (AWS, JWT, tokens, DB strings) |
 | **gitleaks** | High-confidence secret detection (entropy + regex) | gitleaks |
 | **xss** | XSS scanning via dalfox on parametric URLs | dalfox |
