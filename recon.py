@@ -1995,64 +1995,80 @@ def scan_text_secrets(ctx: Ctx, url: str, body: str, artifact: Path,
         add("source_map_exposed", artifact.name, 1, "medium", "high", "verified")
 
 
+def parse_trufflehog_records(records: list[dict]) -> list[dict]:
+    """trufflehog -j emits JSONL with PascalCase fields (v3.x, no -r flag)."""
+    findings = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        fs = (rec.get("SourceMetadata") or {}).get("Data", {}).get("Filesystem", {})
+        findings.append({
+            "rule": str(rec.get("DetectorName", "trufflehog")).lower(),
+            "source_url": str(fs.get("file", "")),
+            "artifact_path": str(fs.get("file", "")),
+            "line": fs.get("line"),
+            "severity": "high",
+            "confidence": "high",
+            "status": "verified" if rec.get("Verified") else "unverified",
+            # trufflehog pre-redacts secrets; fall back to our redactor
+            "evidence": rec.get("Redacted") or redact(str(rec.get("Raw", ""))),
+        })
+    return findings
+
+
 def run_trufflehog(ctx: Ctx, artifacts_dir: Path) -> list[dict]:
     """Deep pass: trufflehog filesystem against the artifact directory."""
     if not ctx.tools.has("trufflehog"):
         return []
-    out = ctx.p("js_scan", "trufflehog.json")
-    verified = bool(ctx.profile.get("js_scan_verified_only", False))
+    out = ctx.p("js_scan", "trufflehog.jsonl")
+    # --results "verified" = verified-only; the full list adds unverified
+    results = "verified" if ctx.profile.get("js_scan_verified_only", True) \
+        else "verified,unknown,unverified,filtered_unverified"
     cmd = [ctx.tools.path("trufflehog"), "filesystem", str(artifacts_dir),
-           "-j", "--results", "verified" if verified else "all",
-           "-r", str(out)]
-    result = run_cmd(ctx, "trufflehog_js_scan", cmd, timeout=900)
-    # trufflehog writes one JSON array (not JSONL) when -r is a .json path
-    records = read_json(out, [])
-    if not isinstance(records, list):
-        records = []
+           "-j", "--results", results, "--no-update"]
+    result = run_cmd(ctx, "trufflehog_js_scan", cmd, timeout=900, out_file=out)
+    records = read_jsonl(out)
+    findings = parse_trufflehog_records(records)
+    ctx.log.debug(f"trufflehog rc={result.rc}, findings={len(findings)}")
+    return findings
+
+
+# mantra (brosck) has no JSON mode: it reads URLs from stdin and prints
+# "[+] <url> [secret]" or, with -d, appends "[Line: N]"
+MANTRA_HIT_RX = re.compile(r"\[\+\]\s+(\S+)\s+\[(?P<secret>[^\]]+)\](?:\s+\[Line:\s*(?P<line>\d+)\])?")
+
+
+def parse_mantra_text(text: str) -> list[dict]:
     findings = []
-    for rec in records:
-        if not isinstance(rec, dict):
+    for line in text.splitlines():
+        m = MANTRA_HIT_RX.search(line)
+        if not m:
             continue
-        raw = str(rec.get("raw", ""))
+        line_no = int(m.group("line")) if m.group("line") else None
         findings.append({
-            "rule": str(rec.get("detectorName", "trufflehog")).lower(),
-            "source_url": str(rec.get("sourceMetadata", {}).get("data", "")),
-            "artifact_path": str(rec.get("sourceName", "")),
-            "line": rec.get("line"),
+            "rule": "mantra",
+            "source_url": m.group(1),
+            "artifact_path": "",
+            "line": line_no,
             "severity": "high",
-            "confidence": "high",
-            "status": "verified",
-            "evidence": redact(raw),
+            "confidence": "medium",
+            "status": "unverified",
+            "evidence": redact(m.group("secret")),
         })
-    ctx.log.debug(f"trufflehog rc={result.rc}, verified={len(findings)}")
     return findings
 
 
 def run_mantra(ctx: Ctx, js_urls: list[str]) -> list[dict]:
-    """Fast CLI adapter: mantra against the JS URL list (record status only)."""
+    """Fast CLI adapter: feed JS URLs to mantra via stdin, parse its text output."""
     if not ctx.tools.has("mantra"):
         return []
-    input_file = ctx.p("js_scan", "urls.txt")
-    write_lines(input_file, js_urls)
-    out = ctx.p("js_scan", "mantra.json")
+    stdin_file = ctx.p("js_scan", "urls.txt")
+    write_lines(stdin_file, js_urls)
+    out = ctx.p("js_scan", "mantra.txt")
     result = run_cmd(ctx, "mantra_js_scan",
-                     [ctx.tools.path("mantra"), "-l", str(input_file),
-                      "-f", "json", "-o", str(out)], timeout=900)
-    records = read_jsonl(out)
-    findings = []
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        findings.append({
-            "rule": str(rec.get("rule", "mantra")).lower(),
-            "source_url": str(rec.get("source", "")),
-            "artifact_path": "",
-            "line": rec.get("line"),
-            "severity": "high",
-            "confidence": "medium",
-            "status": "unverified",
-            "evidence": redact(str(rec.get("secret", ""))),
-        })
+                     [ctx.tools.path("mantra"), "-d", "-s"],
+                     timeout=900, out_file=out, stdin_file=stdin_file)
+    findings = parse_mantra_text(ANSI_RX.sub("", read_text(out)))
     ctx.log.debug(f"mantra rc={result.rc}, results={len(findings)}")
     return findings
 

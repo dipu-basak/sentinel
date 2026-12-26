@@ -59,14 +59,15 @@ echo "[+] gitleaks v8.21.2"
 dl gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz" gitleaks.tgz \
   && tar -xzf gitleaks.tgz gitleaks && rm -f gitleaks.tgz
 
-echo "[+] trufflehog v3.85.1"
-dl trufflehog.tgz "https://github.com/trufflesecurity/trufflehog/releases/download/v3.85.1/trufflehog_3.85.1_Linux_x86_64.tar.gz" trufflehog.tgz \
+echo "[+] trufflehog v3.101.0"
+dl trufflehog.tgz "https://github.com/trufflesecurity/trufflehog/releases/download/v3.101.0/trufflehog_3.101.0_linux_amd64.tar.gz" trufflehog.tgz \
   && tar -xzf trufflehog.tgz trufflehog && chmod +x trufflehog && rm -f trufflehog.tgz \
   || echo "[!] trufflehog: download failed - js_scan deep tier will be skipped"
 
-echo "[+] mantra v0.2.0"
-dl mantra.zip "https://github.com/bangwitharule/mantra/releases/download/v0.2.0/mantra_0.2.0_linux_amd64.zip" mantra.zip \
-  && unzip -oq mantra.zip mantra && chmod +x mantra && rm -f mantra.zip \
+# brosck/mantra ships a bare binary (not a zip); it reads JS URLs from stdin
+echo "[+] mantra v3.1 (brosck)"
+dl mantra "https://github.com/brosck/mantra/releases/download/v3.1/mantra-amd64-linux" mantra \
+  && chmod +x mantra \
   || echo "[!] mantra: download failed - js_scan fast tier will be skipped"
 
 echo "[+] uro v0.5.0"

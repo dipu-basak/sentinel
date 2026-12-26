@@ -106,6 +106,33 @@ class TestNormalizeUrls(unittest.TestCase):
         self.assertEqual(out, ["https://a.com/x.js?v=1", "http://a.com/y.js"])
 
 
+class TestAdapterParsers(unittest.TestCase):
+    """Pure parsers for the external-tool output formats (real v3 shapes)."""
+
+    def test_mantra_detailed_hit(self):
+        text = "\x1b[32m[+]\x1b[37m https://x.com/a.js \x1b[32m[\x1b[37mAKIAIOSFODNN7EXAMPLE\x1b[32m]\x1b[37m \x1b[32m[\x1b[37mLine: 7\x1b[32m]\x1b[37m"
+        found = recon.parse_mantra_text(recon.ANSI_RX.sub("", text))
+        self.assertEqual(len(found), 1)
+        f = found[0]
+        self.assertEqual(f["source_url"], "https://x.com/a.js")
+        self.assertEqual(f["line"], 7)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", f["evidence"])  # redacted
+
+    def test_mantra_no_hit_or_noise(self):
+        self.assertEqual(recon.parse_mantra_text("[*] Processing URL: https://x.com"), [])
+        self.assertEqual(recon.parse_mantra_text("banner line"), [])
+
+    def test_trufflehog_jsonl_pascalcase(self):
+        rec = {"DetectorName": "AWS", "Verified": True, "Raw": "AKIAEXAMPLE:SECRET",
+               "Redacted": "AKIA...CRET",
+               "SourceMetadata": {"Data": {"Filesystem": {"file": "abc.js", "line": 3}}}}
+        found = recon.parse_trufflehog_records([rec])
+        self.assertEqual(found[0]["rule"], "aws")
+        self.assertEqual(found[0]["status"], "verified")
+        self.assertEqual(found[0]["evidence"], "AKIA...CRET")
+        self.assertEqual(found[0]["line"], 3)
+
+
 class TestEntropy(unittest.TestCase):
     def test_high_entropy(self):
         self.assertGreater(recon.shannon_entropy("Q3VzdG9tS2V5VG9rZW5WYWx1ZUFJMDAxMjM0NTY3ODk"), 4.0)
