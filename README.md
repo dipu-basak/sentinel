@@ -63,7 +63,7 @@ scope → passive → puredns → brute → resolve → http → screenshots →
 ## 📦 Getting Started
 
 ### 1. Setup Your Repository
-1. **Fork/Clone** this repository.
+1. **Fork/Clone** this repository (give me a star ⭐ if you like the work).
 2. In your repo's `Settings → Secrets → Actions`, add:
    - `TELEGRAM_API_KEY`: Your bot token from @BotFather.
    - `TELEGRAM_CHAT_ID`: Your chat ID from @userinfobot.
